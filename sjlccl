@@ -1,0 +1,242 @@
+import sys
+import time
+import os
+import numpy as np
+import pandas as pd
+from datetime import datetime, timedelta, timezone
+from PyQt5 import QtWidgets, QtCore, QtGui
+import pyqtgraph as pg
+from tqsdk import TqApi, TqAuth
+from tqsdk.ta import MACD
+from tqsdk.tafunc import ma, ema
+import requests
+from collections import Counter
+# ------------------ K线蜡烛图组件 ------------------
+class CandlestickItem(pg.GraphicsObject):
+    def __init__(self, data):
+        pg.GraphicsObject.__init__(self)
+        self.data = data
+        self.generatePicture()
+    def generatePicture(self):
+        self.picture = QtGui.QPicture()
+        p = QtGui.QPainter(self.picture)
+        p.setPen(pg.mkPen('w'))
+        if len(self.data) > 1:
+            w = (self.data[1][0] - self.data[0][0]) / 3.
+        else:
+            w = 0.3
+        for (t, open_, close, low, high) in self.data:
+            p.drawLine(QtCore.QPointF(t, low), QtCore.QPointF(t, high))
+            if open_ > close:
+                p.setBrush(pg.mkBrush('g'))
+            else:
+                p.setBrush(pg.mkBrush('r'))
+            p.drawRect(QtCore.QRectF(t - w, open_, w * 2, close - open_))
+        p.end()
+    def paint(self, p, *args):
+        p.drawPicture(0, 0, self.picture)
+    def boundingRect(self):
+        return QtCore.QRectF(self.picture.boundingRect())
+    def updateData(self, data):
+        self.data = data
+        self.generatePicture()
+        self.update()
+
+# ------------------ 信号传递对象 ------------------
+class DataUpdateSignal(QtCore.QObject):
+    data_updated = QtCore.pyqtSignal(object)
+    status_updated = QtCore.pyqtSignal(str)
+
+# ------------------ 主窗口 ------------------
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{SYMBOL} {DURATION//60}分钟K线看板 (MACD+PBX) [实时推送+信号保留]")
+        self.setGeometry(100, 100, 1400, 800)
+
+        # 数据相关变量
+        self.full_df = None
+        self.display_df = None
+        self.replay_mode = False
+        self.is_realtime = False
+        self.last_data_time = None
+        self.last_save_date = None
+        self.current_selected_idx = None
+
+        # UI组件
+        central_widget = QtWidgets.QWidget()
+        self.setCentralWidget(central_widget)
+        layout = QtWidgets.QVBoxLayout(central_widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        toolbar = QtWidgets.QToolBar()
+        layout.addWidget(toolbar)
+        self.strategy_checkbox = QtWidgets.QCheckBox("启用T+0策略")
+        self.strategy_checkbox.setChecked(STRATEGY_ENABLED)
+        self.strategy_checkbox.toggled.connect(self.on_strategy_toggled)
+        toolbar.addWidget(self.strategy_checkbox)
+        self.strategy_status_label = QtWidgets.QLabel("策略: 停止")
+        toolbar.addWidget(self.strategy_status_label)
+        toolbar.addSeparator()
+        self.hold_label = QtWidgets.QLabel("持仓: 无")
+        toolbar.addWidget(self.hold_label)
+        spacer = QtWidgets.QWidget()
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        toolbar.addWidget(spacer)
+
+        self.widget = pg.GraphicsLayoutWidget()
+        layout.addWidget(self.widget)
+        self.price_plot = self.widget.addPlot(title=f"{SYMBOL} {DURATION//60}分钟K线 + PBX瀑布线")
+        self.widget.nextRow()
+        self.macd_plot = self.widget.addPlot(title=f"MACD指标 ({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL})")
+        self.macd_plot.setXLink(self.price_plot)
+
+        self.widget.ci.layout.setRowStretchFactor(0, 2)
+        self.widget.ci.layout.setRowStretchFactor(1, 1)
+
+        for p in [self.price_plot, self.macd_plot]:
+            p.showGrid(x=True, y=True, alpha=0.3)
+            p.addLegend()
+            p.setLabel('left', '价格')
+            p.setLabel('bottom', 'K线序号')
+        self.macd_plot.setLabel('left', 'MACD')
+
+        self.statusBar = QtWidgets.QStatusBar()
+        self.setStatusBar(self.statusBar)
+
+        # 图表元素
+        self.candle_item = None
+        self.pbx_curves = {}
+        self.macd_curves = {}
+        self.bar_graph = None
+        self.latest_price_line = None
+        self.latest_price_text = None
+        self.signal_arrows = []
+        self.price_labels = []
+        self.macd_labels = []
+        self.vLine_price = None
+        self.vLine_macd = None
+        self.hLinePrice = None
+        self.hLineMacd = None
+        self.cross_price_label = None
+        self.cross_macd_label = None
+        self.latest_kline_time_str = ""
+        self.market_status = ""
+        self.last_redraw_time = 0
+        self.redraw_interval = 0.5
+
+        # 信号与线程
+        self.data_signal = DataUpdateSignal()
+        self.data_signal.data_updated.connect(self.on_data_updated)
+        self.data_signal.status_updated.connect(self.statusBar.showMessage)
+        self.thread = DataThread(self.data_signal)   # 正确实例化
+        self.thread.hold_status_changed.connect(self.update_hold_display)
+        self.thread.start()
+
+        # 定时器
+        self.timer = QtCore.QTimer()
+        self.timer.timeout.connect(self.update_current_time)
+        self.timer.start(1000)
+
+        self.save_timer = QtCore.QTimer()
+        self.save_timer.timeout.connect(self.check_and_save)
+        self.save_timer.start(60000)
+
+        self.price_plot.scene().sigMouseClicked.connect(self.on_mouse_click)
+
+        self.load_check_timer = QtCore.QTimer()
+        self.load_check_timer.setSingleShot(True)
+        self.load_check_timer.timeout.connect(self.check_and_load_local)
+        self.load_check_timer.start(3000)
+
+    # ------------------ 槽函数 ------------------
+    def on_strategy_toggled(self, enabled):
+        self.thread.strategy_enabled = enabled
+        self.strategy_status_label.setText(f"策略: {'运行中' if enabled else '停止'}")
+        tprint(f"策略已{'启用' if enabled else '禁用'}")
+
+    def update_hold_display(self, hold):
+        self.hold_label.setText(f"持仓: {'多单' if hold else '无'}")
+
+    def update_current_time(self):
+        now = datetime.now().astimezone(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
+        msg = f"系统时间: {now}"
+        if self.latest_kline_time_str:
+            msg += f" | 最新K线: {self.latest_kline_time_str}"
+        if self.last_data_time is not None:
+            idle_seconds = time.time() - self.last_data_time
+            self.market_status = "休市" if idle_seconds > 5 else "交易中"
+        else:
+            self.market_status = "等待数据"
+        msg += f" | 市场: {self.market_status}"
+        if self.replay_mode:
+            msg += " | [复盘模式]"
+        self.statusBar.showMessage(msg)
+
+    def update_market_status(self, df):
+        try:
+            time_series = pd.to_datetime(df['datetime'], errors='coerce')
+            last_valid = time_series.dropna().iloc[-1] if not time_series.dropna().empty else None
+            if last_valid is None:
+                self.latest_kline_time_str = "无有效时间"
+                return
+            if last_valid.tzinfo is None:
+                last_valid = last_valid.tz_localize('UTC')
+            last_bj = last_valid.astimezone(timezone(timedelta(hours=8)))
+            self.latest_kline_time_str = last_bj.strftime('%Y-%m-%d %H:%M:%S')
+        except Exception:
+            self.latest_kline_time_str = "解析错误"
+
+    def check_and_save(self):
+        if not self.is_realtime or self.replay_mode:
+            return
+        now_bj = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8)))
+        current_date = now_bj.date()
+        if self.last_save_date == current_date:
+            return
+        time_str = now_bj.strftime("%H:%M")
+        save_times = ["10:15", "11:30", "15:00", "23:00"]
+        if time_str in save_times:
+            if self.full_df is not None and len(self.full_df) > 0:
+                self.save_kline_data(self.full_df)
+                self.last_save_date = current_date
+                tprint(f"[自动保存] 已保存K线数据于 {time_str}")
+
+    def save_kline_data(self, df):
+        if df is None or len(df) == 0:
+            return
+        try:
+            save_cols = ['open', 'high', 'low', 'close', 'datetime']
+            if 'signal' in df.columns:
+                save_cols.append('signal')
+            save_df = df[save_cols].copy()
+            save_df['datetime'] = pd.to_datetime(save_df['datetime']).dt.strftime('%Y-%m-%d %H:%M:%S')
+            save_df.to_csv(DATA_FILE, index=False)
+            tprint(f"[联机] 原始K线数据已保存至 {DATA_FILE}，共 {len(save_df)} 条")
+        except Exception as e:
+            tprint(f"[联机] 保存K线数据失败: {e}")
+
+    def check_and_load_local(self):
+        if self.last_data_time is not None:
+            tprint("[启动] 已收到实时数据，不加载本地文件")
+            return
+        if os.path.exists(DATA_FILE):
+            try:
+                df_raw = pd.read_csv(DATA_FILE, parse_dates=['datetime'])
+                base_cols = ['open', 'high', 'low', 'close', 'datetime']
+                if not all(col in df_raw.columns for col in base_cols):
+                    tprint("[启动] 本地文件缺少必要列，无法加载")
+                    return
+                df_raw['datetime'] = pd.to_datetime(df_raw['datetime'], utc=True)
+                df = self._compute_full_indicators(df_raw)
+                if 'signal' not in df.columns:
+                    df = self._calculate_history_signals(df)
+                self.replay_mode = True
+                self.full_df = df.copy()
+                self.update_charts(df, is_history=True)
+                tprint(f"[启动] 读取成功，共 {len(df)} 条K线，信号已保留")
+                self.statusBar.showMessage(f"已加载本地历史数据（复盘模式），共 {len(df)} 条K线，历史信号已保留")
+            except Exception as e:
+                tprint(f"[启动] 加载本地文件失败: {e}")
+        else:
+            tprint("[启动] 未找到本地历史数据文件")
